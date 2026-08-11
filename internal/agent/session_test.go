@@ -7,8 +7,8 @@ import (
 )
 
 // TestSupportsSessionResume_PerAdapter pins which adapters advertise durable
-// session resume. Claude and codex have native resume (claude --resume,
-// codex exec resume); every other adapter must run cold so the pipeline's
+// session resume. Claude, Codex, and Pi have native resume (claude --resume,
+// codex exec resume, pi --session); every other adapter must run cold so the pipeline's
 // fallback path records the cold invocation instead of assuming reuse.
 func TestSupportsSessionResume_PerAdapter(t *testing.T) {
 	cases := []struct {
@@ -20,7 +20,7 @@ func TestSupportsSessionResume_PerAdapter(t *testing.T) {
 		{"codex", &codexAgent{bin: "codex"}, true},
 		{"rovodev", &rovodevAgent{bin: "acli"}, false},
 		{"opencode", &opencodeAgent{bin: "opencode"}, false},
-		{"pi", &piAgent{bin: "pi"}, false},
+		{"pi", &piAgent{bin: "pi"}, true},
 		{"copilot", &copilotAgent{bin: "copilot"}, false},
 		{"acpx", &acpxAgent{bin: "acpx", target: "gemini"}, false},
 		{"noop", NewNoop(), false},

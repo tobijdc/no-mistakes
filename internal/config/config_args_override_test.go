@@ -118,6 +118,20 @@ func TestLoadGlobal_AgentArgsOverride_ReservedArgsRejected(t *testing.T) {
 		{"opencode", "--hostname"},
 		{"opencode", "--port"},
 		{"opencode", "--print-logs"},
+		{"pi", "--mode"},
+		{"pi", "--mode=json"},
+		{"pi", "--no-session"},
+		{"pi", "-c"},
+		{"pi", "--continue"},
+		{"pi", "-r"},
+		{"pi", "--resume"},
+		{"pi", "--resume=session-id"},
+		{"pi", "--session"},
+		{"pi", "--session=session-id"},
+		{"pi", "--session-id"},
+		{"pi", "--session-id=session-id"},
+		{"pi", "--fork"},
+		{"pi", "--fork=session-id"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.agent+"_"+tt.arg, func(t *testing.T) {

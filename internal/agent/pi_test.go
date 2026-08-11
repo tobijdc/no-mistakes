@@ -13,7 +13,7 @@ import (
 
 func TestPiAgent_BuildArgs(t *testing.T) {
 	pa := &piAgent{bin: "pi"}
-	args := pa.buildArgs()
+	args := pa.buildArgs(nil)
 
 	expected := []string{"--mode", "json", "--no-session"}
 
@@ -27,9 +27,23 @@ func TestPiAgent_BuildArgs(t *testing.T) {
 	}
 }
 
+func TestPiAgent_BuildArgs_DurableSession(t *testing.T) {
+	pa := &piAgent{bin: "pi"}
+	started := pa.buildArgs(&SessionRef{})
+	if got, want := strings.Join(started, " "), "--mode json"; got != want {
+		t.Fatalf("durable-session args = %q, want %q", got, want)
+	}
+
+	const sessionID = "019ff2f3-5f31-744b-90b8-679074ff7686"
+	resumed := pa.buildArgs(&SessionRef{ID: sessionID})
+	if got, want := strings.Join(resumed, " "), "--mode json --session "+sessionID; got != want {
+		t.Fatalf("resume args = %q, want %q", got, want)
+	}
+}
+
 func TestPiAgent_BuildArgs_PrependsExtraArgs(t *testing.T) {
 	pa := &piAgent{bin: "pi", extraArgs: []string{"--provider", "google"}}
-	args := pa.buildArgs()
+	args := pa.buildArgs(nil)
 
 	expected := []string{"--provider", "google", "--mode", "json", "--no-session"}
 
@@ -45,7 +59,7 @@ func TestPiAgent_BuildArgs_PrependsExtraArgs(t *testing.T) {
 
 func TestPiAgent_BuildArgs_OptOutAddsNoContextFiles(t *testing.T) {
 	pa := &piAgent{bin: "pi", extraArgs: []string{"--system-prompt"}, disableProjectSettings: true}
-	args := pa.buildArgs()
+	args := pa.buildArgs(nil)
 	expected := []string{"--no-context-files", "--system-prompt", "--mode", "json", "--no-session"}
 	if len(args) != len(expected) {
 		t.Fatalf("expected %d args, got %d: %v", len(expected), len(args), args)
@@ -59,7 +73,7 @@ func TestPiAgent_BuildArgs_OptOutAddsNoContextFiles(t *testing.T) {
 
 func TestPiAgent_BuildArgs_OptOutDoesNotDuplicateNoContextFiles(t *testing.T) {
 	pa := &piAgent{bin: "pi", extraArgs: []string{"--provider", "google", "-nc"}, disableProjectSettings: true}
-	args := pa.buildArgs()
+	args := pa.buildArgs(nil)
 	expected := []string{"-nc", "--provider", "google", "--mode", "json", "--no-session"}
 	if len(args) != len(expected) {
 		t.Fatalf("expected %d args, got %d: %v", len(expected), len(args), args)
@@ -73,7 +87,7 @@ func TestPiAgent_BuildArgs_OptOutDoesNotDuplicateNoContextFiles(t *testing.T) {
 
 func TestPiAgent_BuildArgs_OptOutPreservesNoContextFilesOptionValue(t *testing.T) {
 	pa := &piAgent{bin: "pi", extraArgs: []string{"--system-prompt", "-nc"}, disableProjectSettings: true}
-	args := pa.buildArgs()
+	args := pa.buildArgs(nil)
 	expected := []string{"--no-context-files", "--system-prompt", "-nc", "--mode", "json", "--no-session"}
 	if len(args) != len(expected) {
 		t.Fatalf("expected %d args, got %d: %v", len(expected), len(args), args)
@@ -245,6 +259,109 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"user","content":"prompt"
 	}
 	if string(result.Output) != `{"ok":true}` {
 		t.Fatalf("unexpected output: %s", string(result.Output))
+	}
+}
+
+func TestPiAgent_RunCapturesDurableSessionID(t *testing.T) {
+	const sessionID = "019ff2f3-5f31-744b-90b8-679074ff7686"
+	workDir := t.TempDir()
+	bin := writeFakePi(t, t.TempDir(), `#!/bin/sh
+printf '%s\n' "$*" > pi-argv.txt
+cat > /dev/null
+printf '%s\n' '{"type":"session","id":"019ff2f3-5f31-744b-90b8-679074ff7686"}'
+printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":"ok"}]}'
+`, strings.Join([]string{
+		"@echo off",
+		"echo %* > pi-argv.txt",
+		"more > nul",
+		"echo {\"type\":\"session\",\"id\":\"019ff2f3-5f31-744b-90b8-679074ff7686\"}",
+		"echo {\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":\"ok\"}]}",
+	}, "\r\n"))
+
+	for _, tc := range []struct {
+		name    string
+		session *SessionRef
+		resumed bool
+	}{
+		{name: "starts", session: &SessionRef{}},
+		{name: "resumes", session: &SessionRef{ID: sessionID}, resumed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := (&piAgent{bin: bin}).Run(context.Background(), RunOpts{
+				Prompt:  "fix",
+				CWD:     workDir,
+				Session: tc.session,
+			})
+			if err != nil {
+				t.Fatalf("run pi: %v", err)
+			}
+			if result.SessionID != sessionID || result.Resumed != tc.resumed {
+				t.Fatalf("session result = %+v, want session=%q resumed=%v", result, sessionID, tc.resumed)
+			}
+			if result.SessionUsageCumulative {
+				t.Fatal("Pi reports usage for this invocation, not the entire resumed session")
+			}
+			argv, err := os.ReadFile(filepath.Join(workDir, "pi-argv.txt"))
+			if err != nil {
+				t.Fatalf("read captured pi argv: %v", err)
+			}
+			wantArgs := "--mode json"
+			if tc.resumed {
+				wantArgs += " --session " + sessionID
+			}
+			if got := strings.TrimSpace(string(argv)); got != wantArgs {
+				t.Fatalf("pi argv = %q, want %q", got, wantArgs)
+			}
+		})
+	}
+}
+
+func TestPiAgent_RunRejectsUnconfirmedResume(t *testing.T) {
+	bin := writeFakePi(t, t.TempDir(), `#!/bin/sh
+cat > /dev/null
+printf '%s\n' '{"type":"session","id":"019ff2f3-5f31-744b-90b8-679074ff7686"}'
+printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":"ok"}]}'
+`, strings.Join([]string{
+		"@echo off",
+		"more > nul",
+		"echo {\"type\":\"session\",\"id\":\"019ff2f3-5f31-744b-90b8-679074ff7686\"}",
+		"echo {\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":\"ok\"}]}",
+	}, "\r\n"))
+
+	_, err := (&piAgent{bin: bin}).Run(context.Background(), RunOpts{
+		Prompt:  "fix",
+		CWD:     t.TempDir(),
+		Session: &SessionRef{ID: "019ff2f3-5f31-744b-90b8-679074ff7687"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "did not confirm") {
+		t.Fatalf("resume mismatch error = %v", err)
+	}
+}
+
+func TestPiAgent_RunRejectsInvalidResumeID(t *testing.T) {
+	_, err := (&piAgent{bin: "unused"}).Run(context.Background(), RunOpts{
+		Prompt:  "fix",
+		CWD:     t.TempDir(),
+		Session: &SessionRef{ID: "/tmp/not-a-pi-session"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid pi session identity") {
+		t.Fatalf("invalid session error = %v", err)
+	}
+}
+
+func TestPiParser_CapturesFirstValidSessionHeader(t *testing.T) {
+	const sessionID = "019ff2f3-5f31-744b-90b8-679074ff7686"
+	stream := strings.Join([]string{
+		`{"type":"session","id":"not-a-uuid"}`,
+		`{"type":"session","id":"019ff2f3-5f31-744b-90b8-679074ff7686"}`,
+		`{"type":"session","id":"019ff2f3-5f31-744b-90b8-679074ff7687"}`,
+	}, "\n")
+	pp := &piParser{}
+	if err := pp.parse(context.Background(), strings.NewReader(stream)); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if pp.sessionID != sessionID {
+		t.Fatalf("session ID = %q, want first valid %q", pp.sessionID, sessionID)
 	}
 }
 
